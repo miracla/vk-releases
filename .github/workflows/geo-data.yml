@@ -1,0 +1,130 @@
+# Builds the 97 map files from OpenStreetMap and publishes them as the geo-data release.
+# It lives in vk-releases as .github/workflows/geo-data.yml: that repository is public, so its
+# runs are free. The tools come from the map-tools release (vk-map's scripts/map-tools.sh).
+name: Build geo-data
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the maps (off for a trial run)
+        type: boolean
+        default: true
+  # To run by itself on the 2nd of each month, remove the two "# " below. Every run makes the app
+  # propose an update of each map.
+  # schedule:
+  #   - cron: "23 1 2 * *"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: geo-data
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+  FRANCE: https://download.openstreetmap.fr/extracts/europe/france-latest.osm.pbf
+  WATER: https://osmdata.openstreetmap.de/download/water-polygons-split-4326.zip
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Make room on the disk
+        run: |
+          df -h / /mnt || true
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /usr/share/swift
+          df -h /
+
+      - name: Get the tools
+        run: |
+          mkdir -p tools
+          gh release download map-tools --pattern map-tools-linux-x64.tar.gz --output - | tar -xz -C tools
+          echo "Tools from the vk-map commit $(cat tools/commit.txt)"
+
+      - name: Download France
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors -C - -D head.txt -o france.osm.pbf "$FRANCE"
+          date=$(tr -d '\r' < head.txt | sed -n 's/^last-modified: //Ip' | head -1)
+          test -n "$date"
+          date -u -d "$date" +%Y-%m-%d > osm-date.txt
+          ls -l france.osm.pbf
+          cat osm-date.txt
+
+      - name: Cut France into départements
+        run: |
+          tools/mapcut cut france.osm.pbf --regions tools/regions.sqlite -o pieces |
+            tr '\r' '\n' | { grep --line-buffered -v '^ *[0-9]*%$' || true; }
+          test "$(ls pieces/*.osm.pbf | wc -l)" = 97
+          test -s pieces/imports.sh
+          rm france.osm.pbf
+          df -h /
+
+      - name: Download the sea
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors -C - -o water.zip "$WATER"
+          unzip -q -j water.zip -d water
+          rm water.zip
+
+      - name: Build the maps
+        run: |
+          mkdir -p maps logs
+          export MAPGEN=$PWD/tools/mapgen WATER=$PWD/water/water_polygons MAPS=$PWD/maps LOGS=$PWD/logs
+          cd pieces
+          # One mapgen line per piece: each writes into maps/, and its piece is then deleted.
+          one() {
+            id=$(sed -E 's/^"\$MAPGEN" ([^ ]+)\.osm\.pbf .*/\1/' <<< "$1")
+            if sh -c "${1/-o $id.sqlite/-o \"\$MAPS/$id.sqlite\"}" > "$LOGS/$id.log" 2>&1; then
+              rm "$id.osm.pbf"
+              echo "$id $(stat -c %s "$MAPS/$id.sqlite")"
+            else
+              echo "FAILED $id"
+              tail -20 "$LOGS/$id.log"
+              exit 1
+            fi
+          }
+          export -f one
+          grep '^"\$MAPGEN"' imports.sh | tr '\n' '\0' | xargs -0 -P "$(nproc)" -n 1 bash -c 'one "$1"' _
+          cd ..
+          tools/mapcut index maps
+
+      - name: Check the maps
+        run: |
+          test "$(ls maps/*.sqlite | wc -l)" = 97
+          test "$(grep -c '^FR-' maps/index.tsv)" = 97
+          # A map much smaller than the published one means that data is missing.
+          if curl -fsSL "https://github.com/$GH_REPO/releases/download/geo-data/index.tsv" -o old.tsv; then
+            awk -F'\t' '/^#/ { next }
+              NR == FNR { old[$1] = $3; next }
+              $3 < old[$1] * 0.8 { print $1 ": " $3 " bytes, " old[$1] " before"; bad = 1 }
+              END { exit bad }' old.tsv maps/index.tsv
+          fi
+          awk -F'\t' '!/^#/ { b += $3; n++ } END { printf "%d maps, %.2f GB\n", n, b / 1e9 }' maps/index.tsv |
+            tee -a "$GITHUB_STEP_SUMMARY"
+          echo "OpenStreetMap data of $(cat osm-date.txt)" >> "$GITHUB_STEP_SUMMARY"
+
+      # The new files go to a hidden draft, which then takes the place of the old release: the app
+      # never sees half of one, and the old one stays when something fails before the end.
+      - name: Publish
+        if: github.event_name == 'schedule' || inputs.publish
+        run: |
+          gh release delete geo-data-next --yes 2> /dev/null || true
+          notes="vk-map region map files, one per French département, cut from OpenStreetMap's France extract of $(cat osm-date.txt) (download.openstreetmap.fr), with the sea from osmdata.openstreetmap.de. index.tsv lists them (map store 1) and says which app reads them. The files are replaced under the same names at each upload.
+
+          Map data © OpenStreetMap contributors, ODbL."
+          gh release create geo-data-next --draft --target "$GITHUB_SHA" --title "geo-data: France map files" --notes "$notes"
+          retry() { for wait in 5 20 60 0; do "$@" && return; sleep "$wait"; done; return 1; }
+          export -f retry
+          ls maps/*.sqlite maps/index.tsv | xargs -P 4 -n 7 bash -c 'retry gh release upload geo-data-next --clobber "$@"' _
+          id=$(gh api "repos/$GH_REPO/releases?per_page=100" --jq '.[] | select(.draft and .tag_name == "geo-data-next") | .id')
+          test "$(gh api "repos/$GH_REPO/releases/$id/assets?per_page=100" --jq '[.[] | select(.state == "uploaded")] | length')" = 98
+          if gh release view geo-data > /dev/null 2>&1; then
+            gh release delete geo-data --yes
+          fi
+          retry gh api -X PATCH "repos/$GH_REPO/releases/$id" -f tag_name=geo-data -F draft=false -f make_latest=false --jq .html_url
