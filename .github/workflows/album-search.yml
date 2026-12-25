@@ -1,0 +1,77 @@
+# Makes Album's search pack from Google's SigLIP 2 files and publishes it as the album-search-1
+# release. Runs once, when it reaches main; by hand after that. A published pack never changes:
+# the run stops when the release is there already.
+name: Publish album-search
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/album-search.yml
+      - .github/album-search/**
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: album-search
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+  TAG: album-search-1
+  SOURCE: https://storage.googleapis.com/big_vision
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Stop when the pack is published
+        run: |
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "$TAG is published, and a published pack never changes."
+            exit 1
+          fi
+
+      - name: Download the model
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors -o siglip2.npz "$SOURCE/siglip2/siglip2_b32_256.npz"
+          curl -fsSL --retry 5 --retry-all-errors -o gemma.model "$SOURCE/gemma_tokenizer.model"
+          sha256sum -c - <<'SUMS'
+          695c33a58add54589cb8545334f328bf12fcbbffc1f3961563ab6084b609f77b  siglip2.npz
+          6969e64047744a44bb3abfb5c50f8de0f7ed8b571d5444426ef931f651d1a0ef  gemma.model
+          SUMS
+
+      # Album checks each file it downloads against these same numbers.
+      - name: Make the pack
+        run: |
+          python3 -m venv venv
+          venv/bin/pip install --quiet numpy==2.5.5
+          venv/bin/python .github/album-search/make-search-pack.py siglip2.npz gemma.model pack
+          cp .github/album-search/LICENSE.siglip2 pack/
+          sha256sum -c .github/album-search/sha256.txt
+
+      # The files go to a hidden draft first, so album never sees half a pack.
+      - name: Publish
+        run: |
+          drafts() {
+            gh api "repos/$GH_REPO/releases?per_page=100" --jq '.[] | select(.draft and .tag_name == env.TAG) | .id'
+          }
+          for old in $(drafts); do
+            gh api -X DELETE "repos/$GH_REPO/releases/$old"
+          done
+          notes="The search model Album downloads when asked, to find pictures by what they show (pack 1, the same for every platform). Never changed once uploaded.
+
+          SigLIP 2 B/32 256 by Google (google-research/big_vision), CC BY 4.0, converted for Album: weights rounded to 8 bits, vocabulary cut to lower-case Latin pieces. See LICENSE.siglip2."
+          gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "Album search pack 1 (every platform)" --notes "$notes" pack/*
+          id=$(drafts)
+          test "$(gh api "repos/$GH_REPO/releases/$id/assets" --jq '[.[] | select(.state == "uploaded")] | length')" = 3
+          gh api -X PATCH "repos/$GH_REPO/releases/$id" -F draft=false -f make_latest=false --jq .html_url |
+            tee -a "$GITHUB_STEP_SUMMARY"

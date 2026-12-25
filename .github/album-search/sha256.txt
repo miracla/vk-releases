@@ -1,0 +1,3 @@
+2ddfd93527456d54aac9fd44d410c1ba1ca40943d704d671ed33c7c41d34c65e  pack/siglip2-image.album
+6234cbb8997e82a715c89c0b618bd75f9d1b9b4d663c663c3479ba7aa1126577  pack/siglip2-text.album
+7f267ae97d884dbeb31cc7de86d8ef0e97496711c03e708edf23f4ee31af5eb0  pack/LICENSE.siglip2
